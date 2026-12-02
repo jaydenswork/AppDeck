@@ -47,6 +47,8 @@ TaskSession.java 使用 shell 权限调用系统任务接口，不安装 APK。�
 
 归还时将任务通过本程序创建的空根容器移动到主屏底部，并解开容器；随后才恢复主屏窗口配置，最后删除空容器。不能先在横屏副屏恢复 fullscreen：实测 ColorOS 会因此遗留 Activity 绘制偏移。操作只删除本程序创建且确认为空的容器，不移除用户任务，不调用 force-stop。
 
-scrcpy 使用 --no-vd-destroy-content。正常关闭先执行 TaskSession release，成功后才退出 scrcpy；归还失败时保留窗口以便重试。每个会话的本地 XML 与手机 properties 记录支持断连后的保守恢复，手机重启后过期记录不再用于操作可能复用的任务 ID。意外断线造成的系统自动回迁无法保证完全不置前。
+正常关闭先执行 TaskSession release，把任务还到手机后台，成功后才退出 scrcpy。突然拔线时，scrcpy 创建虚拟屏时设置的 `DESTROY_CONTENT_ON_REMOVAL` 由 Android 执行，仍在副屏上的活动随副屏结束，未保存的页面可能丢失。
 
-2.2 的 ResetDisplay.java / appdeck-reset.jar 已不再调用，保留供历史修复参考。2.3 的销毁副屏页面策略由上述租借与归还流程替代。
+新会话在手机端记录副屏的移除策略。重连时，若原副屏已消失且未建立正常归还用的主屏容器，TaskSession 只清理会话记录。中断的正常归还继续处理已记录的容器。旧版会话依照原来的规则修复后台任务的窗口配置。
+
+2.2 的 ResetDisplay.java / appdeck-reset.jar 保留供历史修复参考。

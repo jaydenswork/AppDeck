@@ -52,7 +52,7 @@ namespace AppDeck {
             menu.Items.Add("快捷键",null,(s,e)=>{using(var d=new ShortcutDialog())d.ShowDialog(this);});
             EdgeDock=new EdgeDockController(this,()=>menu.Visible||launching||stopping||closeAllowed||!preview&&!ready);
             EdgeDock.Enabled=edgeAutoHide;
-            reconnect=new ToolStripMenuItem("重新连接",null,async(s,e)=>{try{if(await Stop()){if(pendingSerial!=null){lease.Rebind(pendingSerial);Serial=pendingSerial;pendingSerial=null;}stopping=false;await Start();}}catch(Exception ex){Theme.Error(this,ex);}});menu.Items.Add(reconnect);
+            reconnect=new ToolStripMenuItem("重新连接",null,async(s,e)=>await Reconnect());menu.Items.Add(reconnect);
             menu.Items.Add("切换主题",null,(s,e)=>{Theme.Set(!Theme.Dark);var settings=Preferences.Load();settings.Dark=Theme.Dark;if(!preview)settings.Save();});Theme.Menu(menu);
             viewport.Dock=DockStyle.Fill;viewport.Margin=Padding.Empty;
             placeholder.Dock=DockStyle.Fill;viewport.Controls.Add(placeholder);
@@ -74,18 +74,44 @@ namespace AppDeck {
         public bool MatchesDevice(Device device){return device.SamePhone(Serial,DeviceId);}
         public bool OfferConnection(Device device){
             if(preview||IsDisposed||closeAllowed||ClosingRequested||!MatchesDevice(device)||device.State!="device"||launching)return false;
+            // MainForm offers the current serial first and falls back to another
+            // transport of the same phone only after the original disappears.
+            if(device.Serial!=Serial)ReleaseDisconnectedDock();
             if(process!=null&&!process.HasExited)return false;
             bool changed=pendingSerial!=device.Serial;pendingSerial=device.Serial;
             if(!stopping){ShowReconnectHint();}return changed;
         }
         public void ConnectionUnavailable(){
+            ReleaseDisconnectedDock();
             if(pendingSerial==null)return;pendingSerial=null;
             if(!stopping&&!launching&&(process==null||process.HasExited))ShowReconnectHint();
+        }
+        void ReleaseDisconnectedDock(){
+            if(ClosingRequested||IsDisposed)return;
+            if(EdgeDock.ReleaseOnDisconnect())HideToTray();
+        }
+        async Task Reconnect(){
+            if(!reconnect.Enabled||ClosingRequested||IsDisposed)return;
+            reconnect.Enabled=false;
+            try{
+                if(!await Stop()||ClosingRequested||IsDisposed)return;
+                if(pendingSerial!=null){
+                    lease.Rebind(pendingSerial);
+                    Serial=pendingSerial;
+                    pendingSerial=null;
+                }
+                stopping=false;
+                await Start();
+            }catch(Exception ex){
+                if(IsDisposed||ClosingRequested)return;
+                reconnect.Enabled=true;
+                Theme.Error(this,ex);
+            }
         }
         void ShowReconnectHint(){
             placeholder.Visible=true;reconnect.Enabled=true;offButton.Enabled=false;
             bool available=pendingSerial!=null;reconnect.Text=available?"恢复投屏":"重新连接";
-            placeholder.Stage=available?1:0;placeholder.Text=available?"手机已重新连接\n恢复投屏后将继续使用原来的应用页面。":"连接已结束\n恢复手机连接后，可在这里重新连接。";
+            placeholder.Stage=available?1:0;placeholder.Text=available?"手机已重新连接\n点击“恢复投屏”重新打开应用。":"连接已结束\n恢复手机连接后，可在这里重新连接。";
             stateLabel.Text=available?"手机已重新连接 · 可恢复投屏":"连接已结束 · 正在等待手机重新连接";
         }
         void UI(Action action){if(IsDisposed||Disposing)return;try{BeginInvoke((Action)(()=>{if(!IsDisposed)action();}));}catch(InvalidOperationException){}}
@@ -114,10 +140,14 @@ namespace AppDeck {
                 var probe=await Commands.Adb(Serial,"get-state");probe.Ensure();if(probe.Output.Trim()!="device")throw new Exception("设备未连接，请重新连接后点击“重连”。");
                 if(version!=lifeVersion||stopping||IsDisposed)return;
                 await TaskLease.Recover(Serial,DeviceId);
+                if(version!=lifeVersion||stopping||IsDisposed)return;
+                if(lease.Pending)throw new Exception("上一投屏会话仍在清理，请稍后重试。");
                 var helper=await Commands.Adb(Serial,"push",Path.Combine(Paths.Runtime,"appdeck-layout.jar"),remoteLayoutPath);helper.Ensure();layoutUploaded=true;
                 if(version!=lifeVersion||stopping||IsDisposed)return;
                 string size=flex?(Math.Max(1,viewport.ClientSize.Width)+"x"+Math.Max(1,viewport.ClientSize.Height)+"/160"):DisplayProfile.Argument(preset,landscape);
-                var args=new List<string>{"-s",Serial,"--new-display="+size,"--no-vd-system-decorations","--no-vd-destroy-content",
+                // scrcpy's default removes activities with their virtual display on transport loss.
+                // A normal close explicitly returns the tasks before releasing the display.
+                var args=new List<string>{"-s",Serial,"--new-display="+size,"--no-vd-system-decorations",
                     "--display-ime-policy=local","--keep-active","--video-bit-rate=8M","--max-fps=45","--window-borderless","--no-window-aspect-ratio-lock",
                     "--window-title=AppDeck-video-"+Guid.NewGuid().ToString("N"),"--window-width="+Math.Max(1,viewport.ClientSize.Width),"--window-height="+Math.Max(1,viewport.ClientSize.Height),"--mouse-bind=++++","--no-terminal-title"};
                 if(flex)args.Add("--flex-display");
@@ -125,7 +155,7 @@ namespace AppDeck {
                 if(!clipboard)args.Add("--no-clipboard-autosync");
                 var p=new Process {StartInfo=Commands.Info(Paths.Scrcpy,args),EnableRaisingEvents=true};
                 p.OutputDataReceived+=(s,e)=>Receive(p,e.Data);p.ErrorDataReceived+=(s,e)=>Receive(p,e.Data);
-                p.Exited+=(s,e)=>{try{Log("scrcpy exit code: "+p.ExitCode);}catch{}UI(async()=>{if(process!=p||stopping)return;reconnect.Enabled=false;await Stop();if(IsDisposed||closeAllowed)return;
+                p.Exited+=(s,e)=>{try{Log("scrcpy exit code: "+p.ExitCode);}catch{}UI(async()=>{if(process!=p)return;ReleaseDisconnectedDock();if(stopping)return;reconnect.Enabled=false;await Stop();if(IsDisposed||closeAllowed||ClosingRequested)return;
                     stopping=false;ShowReconnectHint();
                 });};
                 process=p;started=DateTime.UtcNow;Log("AppDeck session; package="+Package+"; serial="+Serial+"; preset="+size+"; flex="+flex);
@@ -258,21 +288,35 @@ namespace AppDeck {
             if(configureTask!=null){try{await configureTask;}catch{}}
             if(layoutTask!=null){try{await layoutTask;}catch{}}
             if(powerTask!=null){try{await powerTask;}catch{}}
-            // Return tasks below the phone's current foreground before removing the display.
-            // If return fails while scrcpy is alive, keep the session instead of losing a page.
-            try{Log(await lease.Return());Log("Task return completed in "+stopWatch.ElapsedMilliseconds+" ms");}
-            catch(Exception ex){
-                Log("Task return: "+ex.Message);
-                if(process!=null&&!process.HasExited){
-                    stopping=false;ready=video!=IntPtr.Zero;reconnect.Enabled=true;Enabled=true;stopTask=null;
-                    stateLabel.Text="任务暂未归还，请恢复连接后重试关闭";
-                    if(directionReady)displayTimer.Start();attachTimer.Start();return false;
+            if(process==null||process.HasExited){
+                // A late release could transfer tasks after the transport has already reconnected.
+                lease.Abandon();
+                Log("Stream ended; deferred lease recovery without returning tasks to the phone screen");
+            }else{
+                // Keep a live session open if its tasks could not be returned to the background.
+                try{
+                    Log(await lease.Return());
+                    Log("Task return completed in "+stopWatch.ElapsedMilliseconds+" ms");
+                }catch(Exception ex){
+                    Log("Task return: "+ex.Message);
+                    if(!process.HasExited){
+                        stopping=false;
+                        ready=video!=IntPtr.Zero;
+                        reconnect.Enabled=true;
+                        Enabled=true;
+                        stateLabel.Text="任务暂未归还，请恢复连接后重试关闭";
+                        if(directionReady)displayTimer.Start();
+                        attachTimer.Start();
+                        return false;
+                    }
+                    lease.Abandon();
                 }
-                lease.Abandon(); // Journal is retried after the device reconnects.
             }
 
             if(screenOwned){try{await Commands.Shell(Serial,"cmd","display","power-reset","0");Log("Restored owned physical display");}catch(Exception ex){Log("Display restore: "+ex.Message);}screenOwned=false;}
-            Task cleanup=null;if(layoutUploaded){cleanup=Commands.Run(Paths.Adb,new[]{"-s",Serial,"shell","rm","-f",remoteLayoutPath},1500);layoutUploaded=false;}
+            Task cleanup=null;
+            if(layoutUploaded&&!lease.Pending)cleanup=Commands.Run(Paths.Adb,new[]{"-s",Serial,"shell","rm","-f",remoteLayoutPath},1500);
+            layoutUploaded=false;
             var p=process;if(p!=null){
                 try{
                     if(!p.HasExited){

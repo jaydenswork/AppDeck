@@ -114,6 +114,7 @@ public final class TaskSession {
         if(stateFile.exists())throw new IllegalStateException("Previous lease must be returned first");
         int user=(Integer)Class.forName("android.app.ActivityManager").getMethod("getCurrentUser").invoke(null);
         state.setProperty("boot",boot());state.setProperty("display",Integer.toString(display));state.setProperty("displayUnique",(String)field(info,"uniqueId"));state.setProperty("package",pkg);state.setProperty("user",Integer.toString(user));
+        state.setProperty("onDisplayRemoval", "destroyContent");
         Object selected=null;
         for(Object t:roots()){
             if(number(t,"displayId")==0&&number(t,"numActivities")>0&&packageName(t).length()>0)remember(t);
@@ -165,7 +166,15 @@ public final class TaskSession {
         if(display<=0||user<0)throw new IllegalArgumentException("Invalid lease state");
         boolean exists=sameDisplay();
         if(recovery&&exists){System.out.println("ACTIVE");return;}
-        cleanEntryBridge();
+        boolean destroyedDisplay = !exists && "destroyContent".equals(state.getProperty("onDisplayRemoval"));
+        if (destroyedDisplay && !state.containsKey("bridge")) {
+            // Android removed the display and its entry bridge. A user may already
+            // have opened the app again on the phone, using the very same task ID.
+            if (!stateFile.delete()) throw new IOException("Cannot remove completed lease");
+            System.out.println("RELEASED tasks=0 displayRemoved=true");
+            return;
+        }
+        if (!destroyedDisplay) cleanEntryBridge();
         List<Object> tasks=new ArrayList<>();
         if(exists)for(Object t:roots())if(number(t,"displayId")==display&&number(t,"numActivities")>0){
             if(number(t,"userId")!=user)throw new IllegalStateException("Unexpected user on virtual display");
@@ -210,8 +219,9 @@ public final class TaskSession {
             organizerType.getMethod("deleteRootTask",token).invoke(organizer,field(bridge,"token"));
         }
         if(!exists){
-            // Disconnect fallback: scrcpy preserves tasks. Repair only our borrowed task's
-            // geometry if still in the background. Never hide a task the user has reopened.
+            // Legacy displays moved tasks to the phone by default. A normal return
+            // interrupted after its bridge was created may also have moved the task.
+            // Restore geometry only while the matching task is still in the background.
             Object t=root(value("leasedTask",-1));
             if(t!=null&&number(t,"displayId")==0&&matches(t,state.getProperty("package",""),user)&&!flag(t,"isVisible")){
                 Object tx=txType.getConstructor().newInstance();restoreConfig(tx,t);apply(tx);

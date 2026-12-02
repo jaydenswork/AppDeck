@@ -26,16 +26,23 @@ namespace AppDeck {
             for(int i=0;i<edges.Length;i++)if(gaps[i]<best||gaps[i]==best&&edges[i]==preferred){best=gaps[i];chosen=edges[i];}
             return best<=distance?chosen:DockEdge.None;
         }
-        public static Rectangle Tab(Rectangle bounds,Rectangle area,DockEdge edge,int thickness){
-            bounds=Rectangle.Intersect(bounds,area);thickness=Math.Max(2,thickness);
-            if(edge==DockEdge.Left||edge==DockEdge.Right)return new Rectangle(edge==DockEdge.Left?area.Left:area.Right-thickness,bounds.Top,thickness,Math.Max(1,bounds.Height));
-            return new Rectangle(bounds.Left,edge==DockEdge.Top?area.Top:area.Bottom-thickness,Math.Max(1,bounds.Width),thickness);
+        public static Rectangle Tab(Rectangle bounds,Rectangle area,DockEdge edge,int dpi,out int gripLength){
+            var visible=Rectangle.Intersect(bounds,area);
+            bool vertical=edge==DockEdge.Left||edge==DockEdge.Right;
+            int available=vertical?visible.Height:visible.Width;
+            gripLength=Math.Min(available,Math.Max(1,(int)Math.Round(available*0.40)));
+            int endPadding=(int)Math.Round(14*dpi/96.0);
+            int length=Math.Min(available,gripLength+2*endPadding);
+            int depth=Math.Min(vertical?area.Width:area.Height,Math.Max(1,(int)Math.Round(9*dpi/96.0)));
+            int offset=(available-length)/2;
+            if(vertical)return new Rectangle(edge==DockEdge.Left?area.Left:area.Right-depth,visible.Top+offset,depth,length);
+            return new Rectangle(visible.Left+offset,edge==DockEdge.Top?area.Top:area.Bottom-depth,length,depth);
         }
-        public static Rectangle Retracted(Rectangle bounds,Rectangle area,DockEdge edge,int thickness){
-            if(edge==DockEdge.Left)bounds.X=area.Left-bounds.Width+thickness;
-            if(edge==DockEdge.Right)bounds.X=area.Right-thickness;
-            if(edge==DockEdge.Top)bounds.Y=area.Top-bounds.Height+thickness;
-            if(edge==DockEdge.Bottom)bounds.Y=area.Bottom-thickness;
+        public static Rectangle Retracted(Rectangle bounds,Rectangle area,DockEdge edge){
+            if(edge==DockEdge.Left)bounds.X=area.Left-bounds.Width;
+            if(edge==DockEdge.Right)bounds.X=area.Right;
+            if(edge==DockEdge.Top)bounds.Y=area.Top-bounds.Height;
+            if(edge==DockEdge.Bottom)bounds.Y=area.Bottom;
             return bounds;
         }
         public static Rectangle Interpolate(Rectangle from,Rectangle to,double progress){
@@ -93,7 +100,13 @@ namespace AppDeck {
             if(owner.WindowState!=FormWindowState.Normal){PrepareForInteraction();Clear();return;}
             if(display==null)return;
             if(EdgeDockLayout.Nearest(owner.Bounds,display.Area,Scale(2),Edge)!=Edge){PrepareForInteraction();Clear();return;}
-            expanded=owner.Bounds;if(Collapsed&&tab!=null)tab.Bounds=EdgeDockLayout.Tab(expanded,display.Area,Edge,Scale(4));
+            expanded=owner.Bounds;if(Collapsed&&tab!=null)PlaceTab();
+        }
+        void PlaceTab(){
+            int dpi=owner.DeviceDpi;
+            int gripLength;
+            var hitBounds=EdgeDockLayout.Tab(expanded,display.Area,Edge,dpi,out gripLength);
+            tab.Place(hitBounds,Edge,dpi,gripLength);
         }
         void ResetDelays(){leaveAt=hoverAt=-1;}
         void Clear(){CancelAnimation();Edge=DockEdge.None;candidate=DockEdge.None;ResetDelays();timer.Stop();if(tab!=null)tab.Hide();}
@@ -133,11 +146,16 @@ namespace AppDeck {
                 nextDisplayCheck=now+1000;var screens=displays();if(screens.Length==0)return;
                 var current=screens.FirstOrDefault(s=>s.Name==display.Name);
                 if(current==null){bool show=Collapsed||animating;PrepareForInteraction();var screen=EdgeDockLayout.DisplayFor(expanded,screens);expanded=EdgeDockLayout.Align(expanded,screen.Area,DockEdge.Top);Move(expanded);if(show)ShowOwner(false);Clear();return;}
-                if(current.Area!=display.Area){CancelAnimation();display=current;expanded=EdgeDockLayout.Align(expanded,current.Area,Edge);Move(expanded);if(tab!=null)tab.Bounds=EdgeDockLayout.Tab(expanded,current.Area,Edge,Scale(4));}
+                if(current.Area!=display.Area){RestoreAnimationBounds();display=current;expanded=EdgeDockLayout.Align(expanded,current.Area,Edge);Move(expanded);if(tab!=null)PlaceTab();}
+                else if(Collapsed&&tab!=null)PlaceTab(); // Recheck the monitor DPI even when its work area is unchanged.
             }
-            if(dragging||!owner.Enabled||owner.WindowState!=FormWindowState.Normal||busy()||Control.MouseButtons!=MouseButtons.None||owner.OwnedForms.Any(f=>f.Visible)){if(animating){CancelAnimation();Move(expanded);}ResetDelays();return;}
+            if(dragging||!owner.Enabled||owner.WindowState!=FormWindowState.Normal||busy()||Control.MouseButtons!=MouseButtons.None||owner.OwnedForms.Any(f=>f.Visible)){if(animating)RestoreAnimationBounds();ResetDelays();return;}
             Point point=pointer();
-            if(animating){if(hiding&&PointerInside(point,owner.Handle,owner.Bounds))Reveal(false);AdvanceAnimation(now);return;}
+            if(animating){
+                if(hiding&&(PointerInside(point,owner.Handle,owner.Bounds)||
+                    (tab.Visible&&PointerInside(point,tab.Handle,tab.Bounds))))Reveal(false);
+                AdvanceAnimation(now);return;
+            }
             if(Collapsed){
                 if(tab!=null&&tab.Visible&&PointerInside(point,tab.Handle,tab.Bounds)){
                     if(hoverAt<0)hoverAt=now;if(now-hoverAt>=40)Reveal(false);
@@ -152,14 +170,21 @@ namespace AppDeck {
             if(Collapsed||Edge==DockEdge.None)return;
             expanded=owner.Bounds;ResetDelays();
             if(tab==null){tab=new EdgeTab();tab.MouseDown+=(s,e)=>{if(e.Button==MouseButtons.Left)Reveal(true);};}
-            tab.Bounds=EdgeDockLayout.Tab(expanded,display.Area,Edge,Scale(4));
-            StartAnimation(true,owner.Bounds,EdgeDockLayout.Retracted(expanded,display.Area,Edge,Scale(4)));
+            PlaceTab();
+            StartAnimation(true,owner.Bounds,EdgeDockLayout.Retracted(expanded,display.Area,Edge));
         }
         void Reveal(bool activate){
-            if(!Collapsed&&!animating)return;
-            Rectangle start=animating?owner.Bounds:EdgeDockLayout.Retracted(expanded,display.Area,Edge,Scale(4));
-            Collapsed=false;if(tab!=null)tab.Hide();ResetDelays();holdUntil=clock()+160;
-            Clip(start);Move(start);ShowOwner(activate);StartAnimation(false,start,expanded);
+            if(!Collapsed&&(!animating||!hiding))return;
+            Rectangle start=animating?owner.Bounds:EdgeDockLayout.Retracted(expanded,display.Area,Edge);
+            Collapsed=false;ResetDelays();holdUntil=clock()+160;
+            if(!owner.Visible){
+                // Expose the existing HWND with an empty region. The strip remains
+                // visible until a sliding frame fills its place on the work area.
+                Clip(start);
+                Move(start);
+                ShowOwner(activate);
+            }else if(activate)owner.Activate();
+            StartAnimation(false,start,expanded);
         }
         void ShowOwner(bool activate){
             changingVisibility=true;Revealing=!activate;bool wasEnabled=owner.Enabled;
@@ -171,10 +196,23 @@ namespace AppDeck {
             animating=true;hiding=hide;animationFrom=from;animationTo=to;animationAt=clock();timer.Interval=15;timer.Start();
         }
         void AdvanceAnimation(long now){
-            double progress=(now-animationAt)/140.0;var bounds=EdgeDockLayout.Interpolate(animationFrom,animationTo,progress);Clip(bounds);Move(bounds);
+            double progress=(now-animationAt)/140.0;
+            var bounds=EdgeDockLayout.Interpolate(animationFrom,animationTo,progress);
+            if(hiding){
+                if(!tab.Visible&&!bounds.Contains(tab.Bounds))tab.Show();
+                Clip(bounds);
+                Move(bounds);
+            }else{
+                Move(bounds);
+                Clip(bounds);
+                if(tab.Visible&&bounds.Contains(tab.Bounds)){
+                    owner.Update();
+                    tab.Hide();
+                }
+            }
             if(progress<1)return;animating=false;timer.Interval=40;
             if(hiding){
-                Collapsed=true;changingVisibility=true;try{owner.Hide();CancelAnimation();Move(expanded);tab.Show();}finally{changingVisibility=false;}
+                Collapsed=true;changingVisibility=true;try{owner.Hide();CancelAnimation();Move(expanded);}finally{changingVisibility=false;}
             }else{CancelAnimation();Move(expanded);holdUntil=clock()+100;}
         }
         void Clip(Rectangle bounds){
@@ -184,10 +222,29 @@ namespace AppDeck {
         void CancelAnimation(){
             animating=false;timer.Interval=40;if(owner.IsHandleCreated)Native.SetWindowRgn(owner.Handle,IntPtr.Zero,true);
         }
+        void RestoreAnimationBounds(){
+            if(!animating)return;
+            Move(expanded);
+            CancelAnimation();
+            if(tab!=null&&tab.Visible){
+                owner.Update();
+                tab.Hide();
+            }
+        }
         public void PrepareForInteraction(){
-            bool restore=animating;CancelAnimation();if(restore)Move(expanded);Collapsed=false;if(tab!=null)tab.Hide();timer.Stop();ResetDelays();holdUntil=clock()+300;
+            RestoreAnimationBounds();Collapsed=false;if(tab!=null)tab.Hide();timer.Stop();ResetDelays();holdUntil=clock()+300;
         }
         public void PrepareForClose(){PrepareForInteraction();Clear();}
+        public bool ReleaseOnDisconnect(){
+            if(Edge==DockEdge.None&&tab==null)return false;
+            bool wasRetracted=Collapsed||(animating&&hiding);
+            PrepareForClose();
+            if(tab!=null){
+                tab.Dispose();
+                tab=null;
+            }
+            return wasRetracted;
+        }
         public void Dispose(){
             if(disposed)return;disposed=true;CancelAnimation();timer.Stop();timer.Dispose();
             owner.HandleCreated-=HandleCreated;owner.HandleDestroyed-=HandleDestroyed;owner.VisibleChanged-=VisibleChanged;owner.LocationChanged-=BoundsChanged;owner.SizeChanged-=BoundsChanged;owner.Disposed-=OwnerDisposed;
@@ -196,12 +253,6 @@ namespace AppDeck {
         [StructLayout(LayoutKind.Sequential)]struct WindowRect {
             public int Left,Top,Right,Bottom;
             public WindowRect(Rectangle r){Left=r.Left;Top=r.Top;Right=r.Right;Bottom=r.Bottom;}
-        }
-        sealed class EdgeTab:Form {
-            public EdgeTab(){FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;TopMost=true;StartPosition=FormStartPosition.Manual;AutoScaleMode=AutoScaleMode.None;DoubleBuffered=true;Text="AppDeck · 移入展开投屏";Cursor=Cursors.Hand;Theme.Watch(this,()=>{BackColor=Theme.Accent;Invalidate();});}
-            protected override bool ShowWithoutActivation{get{return true;}}
-            protected override CreateParams CreateParams{get{var cp=base.CreateParams;cp.ExStyle|=0x08000080;return cp;}}
-            protected override void OnPaint(PaintEventArgs e){e.Graphics.Clear(BackColor);}
         }
     }
     [StructLayout(LayoutKind.Sequential)]internal struct ScreenPoint {

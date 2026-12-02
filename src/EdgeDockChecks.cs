@@ -16,10 +16,19 @@ namespace AppDeck {
                 var aligned=EdgeDockLayout.Align(new Rectangle(-1500,200,size.Width,size.Height),area,edge);
                 Check(EdgeDockLayout.Nearest(aligned,area,14,edge)==edge,"all four edges on a negative-coordinate monitor");
                 Check(aligned.Size==size&&area.Contains(aligned),"snapping preserves dimensions and respects working area");
-                var strip=EdgeDockLayout.Tab(aligned,area,edge,4);
-                Check(area.Contains(strip)&&(strip.Width==4||strip.Height==4),"reveal strip remains inside monitor working area");
-                var hidden=EdgeDockLayout.Retracted(aligned,area,edge,4);var visible=Rectangle.Intersect(hidden,area);
-                Check(hidden.Size==size&&(visible.Width==4||visible.Height==4),"retracted position exposes only an edge strip");
+                foreach(int dpi in new[]{96,144,192}){
+                    int gripLength;
+                    var hit=EdgeDockLayout.Tab(aligned,area,edge,dpi,out gripLength);
+                    bool vertical=edge==DockEdge.Left||edge==DockEdge.Right;
+                    bool atEdge=edge==DockEdge.Left?hit.Left==area.Left:edge==DockEdge.Right?hit.Right==area.Right:edge==DockEdge.Top?hit.Top==area.Top:hit.Bottom==area.Bottom;
+                    int offset=vertical?hit.Top-aligned.Top:hit.Left-aligned.Left;
+                    int remaining=vertical?aligned.Bottom-hit.Bottom:aligned.Right-hit.Right;
+                    Check(area.Contains(hit)&&atEdge&&offset>0&&Math.Abs(offset-remaining)<=1,"centered target at "+edge+" at DPI "+dpi);
+                    int edgeLength=vertical?aligned.Height:aligned.Width;
+                    Check(Math.Abs(gripLength-edgeLength*.4)<=.5,"grip uses 40% of the docked edge at "+edge+" at DPI "+dpi);
+                }
+                var hidden=EdgeDockLayout.Retracted(aligned,area,edge);var visible=Rectangle.Intersect(hidden,area);
+                Check(hidden.Size==size&&(visible.Width==0||visible.Height==0),"first reveal frame does not expose a full-length window edge");
                 Check(EdgeDockLayout.Interpolate(aligned,hidden,0)==aligned&&EdgeDockLayout.Interpolate(aligned,hidden,1)==hidden,"animation endpoints preserve window geometry");
             }
             Check(EdgeDockLayout.Nearest(new Rectangle(-1200,200,360,600),area,14)==DockEdge.None,"free windows do not dock");
@@ -32,13 +41,13 @@ namespace AppDeck {
         public static int Desktop(string folder){
             Directory.CreateDirectory(folder);int result=1;
             using(var runner=new Runner()){runner.Shown+=async(s,e)=>{
-                try{await Windows(folder);File.WriteAllText(Path.Combine(folder,"edge-dock-check.txt"),"PASS: four-edge native move messages; cumulative pointer movement detaches; 220 ms hide / 40 ms hover delays; 140 ms clipped slide with unchanged HWND and dimensions; no activation on hover; menu/dialog/drag pause; pin preservation; minimize/maximize; tray integration; monitor work-area change and disconnect; disposal; main-window isolation; cast and main caption close buttons; immediate hide with delayed cleanup; responsive UI while pending; failed return restores window; retry and duplicate-close coalescing; stable wireless dialog across discovery pulses and missed advertisements; vertical-only scrolling. Real HWND operations with injected pointer, hit target, time and display topology on the primary monitor; no physical cursor movement or Android device access. Physical mouse feel and actual scrcpy playback require separate acceptance.\r\n",Encoding.UTF8);result=0;}
+                try{await Windows(folder);File.WriteAllText(Path.Combine(folder,"edge-dock-check.txt"),"PASS: centered grips span 40% of visible portrait, landscape and oversized window edges at 96/144/192 DPI, with padded hover targets; translucent rounded gradient artwork in both themes; native hit testing at all four physical edges; continuous handoff between the grip and sliding host including cancellation; four-edge native move messages; cumulative pointer movement detaches; 220 ms hide / 40 ms hover delays; 140 ms clipped slide with unchanged HWND and dimensions; no activation on hover; menu/dialog/drag pause; pin preservation; minimize/maximize; tray integration; monitor work-area change and disconnect; disposal; main-window isolation; cast and main caption close buttons; immediate hide with delayed cleanup; responsive UI while pending; failed return restores window; retry and duplicate-close coalescing; stable wireless dialog across discovery pulses and missed advertisements; vertical-only scrolling. Real HWND operations with injected pointer, hit target, time and display topology on the primary monitor; no physical cursor movement or Android device access. Physical mouse feel and actual scrcpy playback require separate acceptance.\r\n",Encoding.UTF8);result=0;}
                 catch(Exception ex){File.WriteAllText(Path.Combine(folder,"edge-dock-check.txt"),ex.ToString(),Encoding.UTF8);}
                 finally{runner.Close();}
             };Application.Run(runner);}return result;
         }
         static async Task Windows(string folder){
-            Geometry();var area=Screen.PrimaryScreen.WorkingArea;long now=0;bool busy=false,occluded=false;Point point=new Point(area.Right+100,area.Bottom+100);
+            Geometry();CheckTabArtwork(folder);var area=Screen.PrimaryScreen.WorkingArea;long now=0;bool busy=false,occluded=false;Point point=new Point(area.Right+100,area.Bottom+100);
             var screens=new[]{new DockDisplay{Name="test",Area=area}};Process childProcess=null;IntPtr child=IntPtr.Zero;
             using(var focus=new Form{Text="AppDeck focus check",ShowInTaskbar=false,StartPosition=FormStartPosition.Manual,Bounds=new Rectangle(area.Left+area.Width/2,area.Top+area.Height/2,120,90)})
             using(var form=new CheckForm{Text="AppDeck edge check",StartPosition=FormStartPosition.Manual,Bounds=new Rectangle(area.Left+90,area.Top+100,360,300),TopMost=true}){
@@ -54,21 +63,51 @@ namespace AppDeck {
                     var ownerHandle=form.Handle;var originalSize=form.Size;
                     foreach(DockEdge edge in new[]{DockEdge.Left,DockEdge.Right,DockEdge.Top,DockEdge.Bottom}){
                         Drag(form,EdgeDockLayout.Align(new Rectangle(area.Left+90,area.Top+100,form.Width,form.Height),area,edge));
-                        Check(dock.Edge==edge,"native drag docks "+edge);focus.Activate();await Task.Delay(25);var foreground=Native.GetForegroundWindow();
+                        Check(dock.Edge==edge,"native drag docks "+edge);focus.Activate();await Task.Delay(25);
                         point=form.Body.PointToScreen(new Point(30,30));now+=700;dock.Poll();now+=700;dock.Poll();
                         Check(form.Visible&&!dock.Collapsed,"pointer in embedded child prevents collapse");
+                        bool gripPresentAtHide=false;
+                        EventHandler onHostHidden=(sender,args)=>{if(!form.Visible)gripPresentAtHide=Native.IsWindowVisible(dock.TabHandle);};
+                        form.VisibleChanged+=onHostHidden;
                         point=new Point(area.Right+100,area.Bottom+100);now+=300;dock.Poll();now+=219;dock.Poll();Check(!dock.Collapsed&&!dock.Animating,"collapse delay");now+=2;dock.Poll();
                         Check(dock.Animating&&form.Visible,"collapse starts a slide instead of disappearing");now+=70;dock.Poll();Check(form.Bounds!=dock.ExpandedBounds&&form.Size==originalSize,"animation moves without resizing");now+=80;dock.Poll();
+                        form.VisibleChanged-=onHostHidden;
+                        Check(gripPresentAtHide,"grip is visible before the host disappears: "+edge);
                         Check(dock.Collapsed&&!form.Visible&&Native.IsWindow(form.Handle)&&Native.IsWindow(child),"collapse keeps both HWNDs "+edge);
                         Check(Native.GetParent(child)==form.Body.Handle&&form.Handle==ownerHandle&&form.Size==originalSize,"native child parent and size preserved "+edge);
                         Check(area.Contains(dock.TabBounds),"strip stays within working area "+edge);
-                        foreground=Native.GetForegroundWindow();int activations=form.Activations;
-                        point=new Point(dock.TabBounds.Left+dock.TabBounds.Width/2,dock.TabBounds.Top+dock.TabBounds.Height/2);now+=40;dock.Poll();now+=39;dock.Poll();Check(dock.Collapsed,"hover delay");now+=2;dock.Poll();
-                        Check(dock.Animating&&form.Visible,"hover starts a reveal animation");FinishAnimation(dock,ref now);
+                        int activations=form.Activations;
+                        var hit=dock.TabBounds;
+                        var strip=dock.TabHandle;
+                        bool vertical=edge==DockEdge.Left||edge==DockEdge.Right;
+                        var ownerOnScreen=Rectangle.Intersect(dock.ExpandedBounds,area);
+                        int edgeLength=vertical?ownerOnScreen.Height:ownerOnScreen.Width;
+                        Check((vertical?hit.Height:hit.Width)>=edgeLength*.4,"native hover area spans the proportional grip: "+edge);
+                        // Hover near the tip, outside the old fixed-length grip's center.
+                        point=new Point(hit.Left+hit.Width/8,hit.Top+hit.Height/8);
+                        if(edge==DockEdge.Left)point.X=hit.Left;
+                        if(edge==DockEdge.Right)point.X=hit.Right-1;
+                        if(edge==DockEdge.Top)point.Y=hit.Top;
+                        if(edge==DockEdge.Bottom)point.Y=hit.Bottom-1;
+                        Check(Native.WindowFromPoint(new ScreenPoint(point))==strip,"native edge hit works outside the painted capsule: "+edge);
+                        now+=40;dock.Poll();now+=39;dock.Poll();Check(dock.Collapsed,"hover delay");now+=2;dock.Poll();
+                        Check(dock.Animating&&form.Visible&&Native.IsWindowVisible(strip),"first reveal frame keeps the grip visible: "+edge);
+                        now+=16;dock.Poll();
+                        Check(form.Bounds.Contains(hit)&&!Native.IsWindowVisible(strip),"the entering window covers the target when it takes over: "+edge);
+                        FinishAnimation(dock,ref now);
+                        Check(!Native.IsWindowVisible(strip),"grip stays hidden through the rest of the reveal: "+edge);
                         Check(!dock.Collapsed&&form.Visible&&form.Bounds==dock.ExpandedBounds&&form.TopMost,"hover reveals without changing pin "+edge);
                         Check(form.Activations==activations,"hover does not activate "+edge);
                     }
-                    busy=true;point=new Point(area.Right+100,area.Bottom+100);now+=1000;dock.Poll();now+=1000;dock.Poll();Check(!dock.Collapsed,"open menu pauses collapse");busy=false;
+                    point=new Point(area.Right+100,area.Bottom+100);
+                    Collapse(dock,ref now);
+                    var handoffGrip=dock.TabHandle;
+                    point=new Point(dock.TabBounds.Left+dock.TabBounds.Width/2,dock.TabBounds.Top+dock.TabBounds.Height/2);
+                    now+=50;dock.Poll();now+=41;dock.Poll();
+                    Check(dock.Animating&&Native.IsWindowVisible(handoffGrip),"handoff is pending when the session becomes busy");
+                    busy=true;now+=5;dock.Poll();
+                    Check(!dock.Animating&&form.Visible&&form.Bounds==dock.ExpandedBounds&&!Native.IsWindowVisible(handoffGrip),"interrupted reveal restores the host and retires the grip");
+                    point=new Point(area.Right+100,area.Bottom+100);now+=1000;dock.Poll();now+=1000;dock.Poll();Check(!dock.Collapsed,"open menu pauses collapse");busy=false;
                     using(var dialog=new Form{ShowInTaskbar=false,StartPosition=FormStartPosition.Manual,Bounds=new Rectangle(area.Left+area.Width/2,area.Top+100,120,90)}){
                         dialog.Show(form);now+=1000;dock.Poll();now+=1000;dock.Poll();Check(!dock.Collapsed,"owned dialog pauses collapse");dialog.Close();
                     }
@@ -89,6 +128,21 @@ namespace AppDeck {
                     var newArea=new Rectangle(area.Left+30,area.Top+20,area.Width-70,area.Height-50);screens=new[]{new DockDisplay{Name="test",Area=newArea}};now+=1100;dock.Poll();Check(newArea.Contains(dock.TabBounds),"working area change moves strip");
                     screens=new[]{new DockDisplay{Name="replacement",Area=area}};now+=1100;dock.Poll();Check(form.Visible&&!dock.Collapsed&&dock.Edge==DockEdge.None&&area.Contains(form.Bounds),"removed monitor restores reachable window");
                     form.DrawToBitmapAndSave(Path.Combine(folder,"edge-dock-window.png"));
+                    foreach(bool disconnectMidSlide in new[]{false,true}){
+                        Drag(form,EdgeDockLayout.Align(form.Bounds,area,DockEdge.Right));
+                        now+=1000;dock.Poll();now+=230;dock.Poll();
+                        if(!disconnectMidSlide)FinishAnimation(dock,ref now);
+                        Check(disconnectMidSlide?dock.Animating:dock.Collapsed,"session is retracting or retracted before USB loss");
+                        var strip=dock.TabHandle;
+                        var stripBounds=dock.TabBounds;
+                        busy=true;
+                        Check(dock.ReleaseOnDisconnect(),"disconnected retracted window requests a tray entry");
+                        Check(dock.Edge==DockEdge.None&&!dock.Collapsed&&!dock.Animating&&!Native.IsWindow(strip),"disconnect releases the dock and destroys its native strip even while the session is busy");
+                        point=new Point(stripBounds.Left,stripBounds.Top+8);
+                        now+=1000;dock.Poll();
+                        Check(!Native.IsWindowVisible(strip)&&!dock.ReleaseOnDisconnect(),"repeated disconnect and hover cannot revive the strip");
+                        busy=false;point=new Point(area.Right+100,area.Bottom+100);form.Show();
+                    }
                     Drag(form,EdgeDockLayout.Align(form.Bounds,area,DockEdge.Left));Collapse(dock,ref now);dock.Enabled=false;Check(form.Visible&&!dock.Collapsed&&dock.Edge==DockEdge.None,"disabling reveals collapsed window");
                     Check(Native.IsWindow(child)&&form.Handle==ownerHandle,"full cycle preserves native child");
                     var stripHandle=dock.TabHandle;dock.Dispose();Check(!Native.IsWindow(stripHandle)&&Native.IsWindow(child),"disposal removes only the reveal strip");
@@ -104,7 +158,10 @@ namespace AppDeck {
                 cast.EdgeDock.Enabled=true;
                 Drag(cast,EdgeDockLayout.Align(cast.Bounds,area,DockEdge.Left));Check(cast.EdgeDock.Edge==DockEdge.Left,"cast window owns docking controller");
                 var handle=cast.Handle;cast.HideToTray();Check(cast.HiddenToTray&&!cast.Visible&&!cast.EdgeDock.Collapsed,"Alt+W tray behavior remains distinct");
-                cast.RestoreFromTray();Check(cast.Visible&&!cast.HiddenToTray&&cast.Handle==handle,"tray restoration preserves cast HWND");await cast.StopAndClose();
+                cast.RestoreFromTray();Check(cast.Visible&&!cast.HiddenToTray&&cast.Handle==handle,"tray restoration preserves cast HWND");
+                cast.ConnectionUnavailable();
+                Check(cast.Visible&&!cast.HiddenToTray&&cast.EdgeDock.Edge==DockEdge.None,"disconnect releases expanded cast without hiding its reconnect window");
+                await cast.StopAndClose();
             }
             using(var main=new MainForm(new[]{"--preview"})){
                 main.StartPosition=FormStartPosition.Manual;main.Location=new Point(area.Left+30,area.Top+30);main.CreateControl();var before=main.Bounds;
@@ -130,6 +187,77 @@ namespace AppDeck {
                 CloseButton(main).PerformClick();for(int retry=0;retry<20&&!main.IsDisposed;retry++)await Task.Delay(25);Check(main.IsDisposed,"main caption close button exits with no active leases");
             }
             await WirelessDialogChecks.Run(folder);
+        }
+        static void CheckTabArtwork(string folder){
+            const int dpi=144;
+            var area=new Rectangle(0,0,360,210);
+            CheckProportionalTabLengths();
+            foreach(bool dark in new[]{false,true}){
+                using(var preview=new Bitmap(area.Width,area.Height))
+                using(var canvas=Graphics.FromImage(preview)){
+                    canvas.Clear(dark?Color.FromArgb(38,40,46):Color.FromArgb(239,240,243));
+                    foreach(DockEdge edge in new[]{DockEdge.Left,DockEdge.Right,DockEdge.Top,DockEdge.Bottom}){
+                        int gripLength;
+                        var hit=EdgeDockLayout.Tab(area,area,edge,dpi,out gripLength);
+                        using(var grip=new Bitmap(hit.Width,hit.Height,System.Drawing.Imaging.PixelFormat.Format32bppPArgb)){
+                            EdgeTabArtwork.Draw(grip,edge,dpi,dark,gripLength);
+                            int maxAlpha;
+                            var ink=MeasureCapsule(grip,out maxAlpha);
+                            int left=ink.Left,top=ink.Top,right=ink.Right-1,bottom=ink.Bottom-1;
+                            Check(right>=left&&bottom>=top&&left>0&&top>0&&right<grip.Width-1&&bottom<grip.Height-1,"visible capsule fits inside its hover area: "+edge);
+                            Check(maxAlpha>80&&maxAlpha<255,"translucent capsule: "+edge);
+                            int cx=(left+right)/2,cy=(top+bottom)/2;
+                            bool vertical=edge==DockEdge.Left||edge==DockEdge.Right;
+                            Point near=vertical?new Point(cx,(top*3+bottom)/4):new Point((left*3+right)/4,cy);
+                            Point far=vertical?new Point(cx,(top+bottom*3)/4):new Point((left+right*3)/4,cy);
+                            var middle=grip.GetPixel(cx,cy);
+                            Check(grip.GetPixel(near.X,near.Y)!=middle||grip.GetPixel(far.X,far.Y)!=middle,"gradient varies along capsule: "+edge);
+                            Check(grip.GetPixel(left,top).A<middle.A&&grip.GetPixel(right,bottom).A<middle.A,"rounded capsule tips: "+edge);
+                            canvas.DrawImageUnscaled(grip,hit.Location);
+                        }
+                    }
+                    preview.Save(Path.Combine(folder,dark?"edge-grip-dark.png":"edge-grip-light.png"),System.Drawing.Imaging.ImageFormat.Png);
+                }
+            }
+        }
+        static void CheckProportionalTabLengths(){
+            var workArea=new Rectangle(-1280,40,1280,960);
+            var windowSizes=new[]{new Size(360,821),new Size(1001,401),new Size(1700,1300)};
+            foreach(var size in windowSizes)
+            foreach(DockEdge edge in new[]{DockEdge.Left,DockEdge.Right,DockEdge.Top,DockEdge.Bottom})
+            foreach(int dpi in new[]{96,144,192}){
+                bool vertical=edge==DockEdge.Left||edge==DockEdge.Right;
+                var window=EdgeDockLayout.Align(new Rectangle(workArea.Location,size),workArea,edge);
+                var visible=Rectangle.Intersect(window,workArea);
+                int visibleEdge=vertical?visible.Height:visible.Width;
+                int gripLength;
+                var hit=EdgeDockLayout.Tab(window,workArea,edge,dpi,out gripLength);
+                using(var grip=new Bitmap(hit.Width,hit.Height,System.Drawing.Imaging.PixelFormat.Format32bppPArgb)){
+                    EdgeTabArtwork.Draw(grip,edge,dpi,false,gripLength);
+                    int maxAlpha;
+                    var ink=MeasureCapsule(grip,out maxAlpha);
+                    int inkLength=vertical?ink.Height:ink.Width;
+                    int leading=vertical?ink.Top:ink.Left;
+                    int trailing=vertical?hit.Height-ink.Bottom:hit.Width-ink.Right;
+                    string description=edge+" "+size+" at "+dpi+" DPI";
+                    Check(Math.Abs(inkLength-visibleEdge*.4)<=2,"painted length follows 40% of the visible window edge: "+description);
+                    Check(Math.Abs(leading-trailing)<=2&&Math.Abs(leading-14*dpi/96.0)<=2,"both tips leave a DPI-scaled hover margin: "+description);
+                }
+            }
+        }
+        static Rectangle MeasureCapsule(Bitmap grip,out int maxAlpha){
+            int left=grip.Width,top=grip.Height,right=-1,bottom=-1;
+            maxAlpha=0;
+            for(int y=0;y<grip.Height;y++){
+                for(int x=0;x<grip.Width;x++){
+                    int alpha=grip.GetPixel(x,y).A;
+                    maxAlpha=Math.Max(maxAlpha,alpha);
+                    if(alpha<=8)continue;
+                    left=Math.Min(left,x);right=Math.Max(right,x);
+                    top=Math.Min(top,y);bottom=Math.Max(bottom,y);
+                }
+            }
+            return right<left?Rectangle.Empty:Rectangle.FromLTRB(left,top,right+1,bottom+1);
         }
         static void Drag(Form form,Rectangle target){
             SendMessage(form.Handle,0x231,IntPtr.Zero,IntPtr.Zero);form.Bounds=Moving(form,target);SendMessage(form.Handle,0x232,IntPtr.Zero,IntPtr.Zero);
